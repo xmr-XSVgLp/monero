@@ -1787,14 +1787,13 @@ bool Blockchain::complete_timestamps_vector(uint64_t start_top_height, std::vect
     return true;
 
   CRITICAL_REGION_LOCAL(m_blockchain_lock);
-  size_t need_elements = BLOCKCHAIN_TIMESTAMP_CHECK_WINDOW - timestamps.size();
+  const size_t need_elements = BLOCKCHAIN_TIMESTAMP_CHECK_WINDOW - timestamps.size();
   CHECK_AND_ASSERT_MES(start_top_height < m_db->height(), false, "internal error: passed start_height not < " << " m_db->height() -- " << start_top_height << " >= " << m_db->height());
-  size_t stop_offset = start_top_height > need_elements ? start_top_height - need_elements : 0;
-  timestamps.reserve(timestamps.size() + start_top_height - stop_offset);
-  while (start_top_height != stop_offset)
+  const size_t count = std::min<uint64_t>(need_elements, start_top_height + 1);
+  timestamps.reserve(timestamps.size() + count);
+  for (size_t i = 0; i < count; ++i)
   {
-    timestamps.push_back(m_db->get_block_timestamp(start_top_height));
-    --start_top_height;
+    timestamps.push_back(m_db->get_block_timestamp(start_top_height - i));
   }
   return true;
 }
@@ -1815,7 +1814,9 @@ bool Blockchain::build_alt_chain(const crypto::hash &prev_id, std::list<block_ex
       bei.cumulative_difficulty = data.cumulative_difficulty_high;
       bei.cumulative_difficulty = (bei.cumulative_difficulty << 64) + data.cumulative_difficulty_low;
       bei.already_generated_coins = data.already_generated_coins;
-      timestamps.push_back(bei.bl.timestamp);
+      // Ancestors are visited newest first.
+      if (timestamps.size() < BLOCKCHAIN_TIMESTAMP_CHECK_WINDOW)
+        timestamps.push_back(bei.bl.timestamp);
       alt_chain.push_front(std::move(bei));
       found = m_db->get_alt_block(bei.bl.prev_id, &data, &blob);
     }
@@ -5619,7 +5620,7 @@ void Blockchain::cancel()
 }
 
 #if defined(PER_BLOCK_CHECKPOINT)
-static const char expected_block_hashes_hash[] = "1ce21725b4753294c19c98530a27486f1ecbd781443fca64cedebb754454df9b";
+static const char expected_block_hashes_hash[] = "956bd8879eaffb3315224b7a70bdab1c634f60ca38702fdf06cbae0a8704f546";
 void Blockchain::load_compiled_in_block_hashes(const GetCheckpointsCallback& get_checkpoints)
 {
   if (get_checkpoints == nullptr || !m_fast_sync)
