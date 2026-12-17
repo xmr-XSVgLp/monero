@@ -31,7 +31,9 @@
 // Only blocking D-Bus calls are used, so no GLib main loop is needed:
 //   - scan: Adapter1.StartDiscovery, then the object tree is read until a Trezor shows up
 //   - open: Device1.Pair (the desktop's Bluetooth agent shows the code), Device1.Connect,
-//           GattCharacteristic1.AcquireNotify (a socket that delivers one notification per read)
+//           GattCharacteristic1.AcquireNotify (a socket that delivers one notification per read);
+//           a link that drops on the way (the Trezor does so right after pairing) is retried
+//   - close: releases the notify socket and leaves the link up for the next open
 //   - write: GattCharacteristic1.WriteValue with type "request" (write with response)
 // The device id is the Bluetooth address (AA:BB:CC:DD:EE:FF).
 
@@ -213,8 +215,8 @@ namespace {
 
   class LinuxConnection : public hw::trezor::ble::Connection {
   public:
-    LinuxConnection(std::string device, std::string write_char, int notify_fd)
-      : m_device(std::move(device)), m_write(std::move(write_char)), m_fd(notify_fd) {}
+    LinuxConnection(std::string write_char, int notify_fd)
+      : m_write(std::move(write_char)), m_fd(notify_fd) {}
     ~LinuxConnection() override { try { close(); } catch (...) {} }
 
     void write(const void * data, size_t size) override {
@@ -245,19 +247,94 @@ namespace {
 
     void close() override {
       if (m_fd < 0) return;
-      ::close(m_fd);   // closing the notify socket unsubscribes
+      // Closing the notify socket unsubscribes. The Bluetooth link stays up (as on macOS, where
+      // the system keeps it): the wallet closes and reopens the device between steps, and dropping
+      // the link each time made the Trezor take ~30 s to come back.
+      ::close(m_fd);
       m_fd = -1;
-      try {
-        GVariant * r = call(m_device, "org.bluez.Device1", "Disconnect", nullptr, nullptr, 5000, "Bluetooth disconnect");
-        g_variant_unref(r);
-      } catch (const std::exception &) {}
     }
 
   private:
-    std::string m_device;
     std::string m_write;
     int m_fd;
   };
+  // A step failed because the link dropped or is not up yet: open() retries these.
+  struct LinkLost : std::runtime_error { using std::runtime_error::runtime_error; };
+
+  bool link_error(const std::string & msg) {
+    for (const char * name : {"NotConnected", "Not connected", "connection lost", "Failed", "InProgress",
+                              "NotPermitted", "Software caused connection abort", "Timeout", "le-connection-abort"}) {
+      if (has_error(msg, name)) return true;
+    }
+    return false;
+  }
+
+  // Connects (if needed), waits for the Trezor characteristics and acquires the notify socket.
+  int connect_and_subscribe(const std::string & device_id, const std::string & path, std::string & write_char) {
+    Tree tree = read_tree();
+    const Device * dev = find_device(tree, device_id);
+    if (!dev) throw LinkLost("the Trezor disappeared from BlueZ");
+    if (!dev->connected) {
+      try {
+        g_variant_unref(call(path, "org.bluez.Device1", "Connect", nullptr, nullptr, 30000, "connect"));
+      } catch (const std::runtime_error & e) {
+        if (!has_error(e.what(), "AlreadyConnected")) throw LinkLost(e.what());
+      }
+    }
+    std::string notify_char;
+    const auto begin = std::chrono::steady_clock::now();
+    auto waited = [&] { return std::chrono::steady_clock::now() - begin; };
+    while (true) {
+      tree = read_tree();
+      dev = find_device(tree, device_id);
+      if (!dev || !dev->connected) throw LinkLost("connection lost while discovering services");
+      write_char.clear();
+      for (const auto & kv : tree.characteristics) {
+        if (kv.first.compare(0, path.size() + 1, path + "/") != 0) continue;
+        if (g_ascii_strcasecmp(kv.second.c_str(), WRITE_UUID) == 0) write_char = kv.first;
+        if (g_ascii_strcasecmp(kv.second.c_str(), NOTIFY_UUID) == 0) notify_char = kv.first;
+      }
+      if (dev->services_resolved && !write_char.empty() && !notify_char.empty()) break;
+      // services resolved for a few seconds without the Trezor characteristics: something else
+      if (dev->services_resolved && waited() > std::chrono::seconds(5)) {
+        throw std::runtime_error("This Bluetooth device is not a Trezor (Trezor service not found)");
+      }
+      if (waited() > std::chrono::seconds(20)) throw LinkLost("timed out while discovering services");
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+
+    // AcquireNotify hands over a socket that delivers one notification per read
+    GVariantBuilder opts;
+    g_variant_builder_init(&opts, G_VARIANT_TYPE("a{sv}"));
+    GUnixFDList * fds = nullptr;
+    GVariant * reply = nullptr;
+    try {
+      reply = call(notify_char, "org.bluez.GattCharacteristic1", "AcquireNotify", g_variant_new("(a{sv})", &opts),
+                   "(hq)", 30000, "Bluetooth subscription to the Trezor failed", &fds);
+    } catch (const std::runtime_error & e) {
+      if (has_error(e.what(), "Authentication") || has_error(e.what(), "Encryption")) {
+        throw std::runtime_error(std::string(e.what()) +
+          ". If the Trezor forgot this computer, remove it in the system Bluetooth settings and try again");
+      }
+      if (link_error(e.what())) throw LinkLost(e.what());
+      throw;
+    }
+    gint32 handle = 0;
+    guint16 mtu = 0;
+    g_variant_get(reply, "(hq)", &handle, &mtu);
+    g_variant_unref(reply);
+    GError * error = nullptr;
+    const int fd = fds ? g_unix_fd_list_get(fds, handle, &error) : -1;
+    if (fds) g_object_unref(fds);
+    if (fd < 0) throw LinkLost("subscription failed: " + take_error(error));
+    // THP over Bluetooth uses 244-byte packets, which needs an ATT MTU of at least 247.
+    g_message("Trezor Bluetooth connected, ATT MTU %u", static_cast<unsigned>(mtu));
+    if (mtu < hw::trezor::ble::PACKET_SIZE + 3) {
+      ::close(fd);
+      throw std::runtime_error("Bluetooth link too small for the Trezor (MTU " + std::to_string(mtu) + ")");
+    }
+    return fd;
+  }
 }
 
 namespace hw {
@@ -324,71 +401,31 @@ namespace ble {
         g_variant_unref(call(path, "org.bluez.Device1", "Pair", nullptr, nullptr, 120000,
                              "Bluetooth pairing with the Trezor failed (confirm the code on the Trezor and on the computer)"));
       } catch (const std::runtime_error & e) {
-        if (!has_error(e.what(), "AlreadyExists")) throw;
+        // the Trezor may drop the link as soon as the bond is stored: what counts is the result
+        const Tree after = read_tree();
+        const Device * now = find_device(after, device_id);
+        if (!has_error(e.what(), "AlreadyExists") && !(now && now->paired)) throw;
       }
       try { set_property(path, "org.bluez.Device1", "Trusted", g_variant_new_boolean(TRUE)); } catch (const std::exception &) {}
     }
 
-    // 2. connect and wait for the GATT services
-    if (!dev->connected) {
+    // 2-3. connect, find the characteristics and subscribe. Right after pairing the Trezor drops
+    // the link once and comes back, so a lost link is retried instead of failing the open.
+    std::string last_error;
+    for (int attempt = 1; attempt <= 4; ++attempt) {
+      if (attempt > 1) {
+        g_message("Trezor Bluetooth: retrying after: %s", last_error.c_str());
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+      }
       try {
-        g_variant_unref(call(path, "org.bluez.Device1", "Connect", nullptr, nullptr, 30000, "Could not connect to the Trezor over Bluetooth"));
-      } catch (const std::runtime_error & e) {
-        if (!has_error(e.what(), "AlreadyConnected")) throw;
+        std::string write_char;
+        const int fd = connect_and_subscribe(device_id, path, write_char);
+        return std::unique_ptr<Connection>(new LinuxConnection(write_char, fd));
+      } catch (const LinkLost & e) {
+        last_error = e.what();
       }
     }
-    std::string write_char, notify_char;
-    const auto begin = std::chrono::steady_clock::now();
-    auto waited = [&] { return std::chrono::steady_clock::now() - begin; };
-    while (true) {
-      tree = read_tree();
-      dev = find_device(tree, device_id);
-      if (!dev || !dev->connected) throw std::runtime_error("Bluetooth: connection lost while discovering services");
-      for (const auto & kv : tree.characteristics) {
-        if (kv.first.compare(0, path.size() + 1, path + "/") != 0) continue;
-        if (g_ascii_strcasecmp(kv.second.c_str(), WRITE_UUID) == 0) write_char = kv.first;
-        if (g_ascii_strcasecmp(kv.second.c_str(), NOTIFY_UUID) == 0) notify_char = kv.first;
-      }
-      if (dev->services_resolved && !write_char.empty() && !notify_char.empty()) break;
-      // services resolved for a few seconds without the Trezor characteristics: something else
-      if (dev->services_resolved && waited() > std::chrono::seconds(5)) {
-        throw std::runtime_error("This Bluetooth device is not a Trezor (Trezor service not found)");
-      }
-      if (waited() > std::chrono::seconds(20)) throw std::runtime_error("Bluetooth: timed out while discovering services");
-      std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    }
-
-    // 3. subscribe: AcquireNotify hands over a socket that delivers one notification per read
-    GVariantBuilder opts;
-    g_variant_builder_init(&opts, G_VARIANT_TYPE("a{sv}"));
-    GUnixFDList * fds = nullptr;
-    GVariant * reply = nullptr;
-    try {
-      reply = call(notify_char, "org.bluez.GattCharacteristic1", "AcquireNotify", g_variant_new("(a{sv})", &opts),
-                   "(hq)", 30000, "Bluetooth subscription to the Trezor failed", &fds);
-    } catch (const std::runtime_error & e) {
-      try { g_variant_unref(call(path, "org.bluez.Device1", "Disconnect", nullptr, nullptr, 5000, "")); } catch (...) {}
-      if (has_error(e.what(), "NotPermitted") || has_error(e.what(), "Authentication") || has_error(e.what(), "Encryption")) {
-        throw std::runtime_error(std::string(e.what()) +
-          ". If the Trezor forgot this computer, remove it in the system Bluetooth settings and try again");
-      }
-      throw;
-    }
-    gint32 handle = 0;
-    guint16 mtu = 0;
-    g_variant_get(reply, "(hq)", &handle, &mtu);
-    g_variant_unref(reply);
-    GError * error = nullptr;
-    const int fd = fds ? g_unix_fd_list_get(fds, handle, &error) : -1;
-    if (fds) g_object_unref(fds);
-    if (fd < 0) throw std::runtime_error("Bluetooth subscription to the Trezor failed: " + take_error(error));
-    // THP over Bluetooth uses 244-byte packets, which needs an ATT MTU of at least 247.
-    g_message("Trezor Bluetooth connected, ATT MTU %u", static_cast<unsigned>(mtu));
-    if (mtu < PACKET_SIZE + 3) {
-      ::close(fd);
-      throw std::runtime_error("Bluetooth link too small for the Trezor (MTU " + std::to_string(mtu) + ")");
-    }
-    return std::unique_ptr<Connection>(new LinuxConnection(path, write_char, fd));
+    throw std::runtime_error("Could not connect to the Trezor over Bluetooth: " + last_error);
   }
 
 }}}
