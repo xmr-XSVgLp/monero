@@ -70,15 +70,32 @@ set(trezor_sources
 
 set(trezor_private_headers)
 
-# Bluetooth LE transport (Trezor Safe 7), macOS only: CoreBluetooth via Objective-C++
-if(APPLE AND NOT IOS AND NOT DEFINED USE_DEVICE_TREZOR_BLE)
-    set(USE_DEVICE_TREZOR_BLE ON)
+# Bluetooth LE transport (Trezor Safe 7): CoreBluetooth via Objective-C++ on macOS,
+# BlueZ over the system D-Bus (GIO) on Linux
+if(NOT DEFINED USE_DEVICE_TREZOR_BLE)
+    if(APPLE AND NOT IOS)
+        set(USE_DEVICE_TREZOR_BLE ON)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
+        find_package(PkgConfig QUIET)
+        if(PKG_CONFIG_FOUND)
+            pkg_check_modules(TREZOR_GIO IMPORTED_TARGET GLOBAL gio-unix-2.0)
+        endif()
+        if(TREZOR_GIO_FOUND)
+            set(USE_DEVICE_TREZOR_BLE ON)
+        else()
+            message(STATUS "Trezor Bluetooth disabled: gio-unix-2.0 (libglib2.0-dev) not found")
+        endif()
+    endif()
 endif()
 if(USE_DEVICE_TREZOR_BLE)
     list(APPEND trezor_headers trezor/ble.hpp)
-    list(APPEND trezor_sources trezor/ble_macos.mm)
-    # compiled by the C++ compiler as Objective-C++, so the OBJCXX language need not be enabled
-    set_source_files_properties(trezor/ble_macos.mm PROPERTIES LANGUAGE CXX COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
+    if(APPLE)
+        list(APPEND trezor_sources trezor/ble_macos.mm)
+        # compiled by the C++ compiler as Objective-C++, so the OBJCXX language need not be enabled
+        set_source_files_properties(trezor/ble_macos.mm PROPERTIES LANGUAGE CXX COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
+    else()
+        list(APPEND trezor_sources trezor/ble_linux.cpp)
+    endif()
 endif()
 
 
@@ -116,9 +133,16 @@ if(DEVICE_TREZOR_READY)
             ${EXTRA_LIBRARIES})
 
     if(USE_DEVICE_TREZOR_BLE)
-        message(STATUS "Trezor Bluetooth (CoreBluetooth) enabled")
         target_compile_definitions(device_trezor PUBLIC HAVE_TREZOR_BLE=1)
-        target_link_libraries(device_trezor PUBLIC "-framework Foundation" "-framework CoreBluetooth")
+        if(APPLE)
+            message(STATUS "Trezor Bluetooth (CoreBluetooth) enabled")
+            target_link_libraries(device_trezor PUBLIC "-framework Foundation" "-framework CoreBluetooth")
+        else()
+            message(STATUS "Trezor Bluetooth (BlueZ) enabled")
+            # sources are compiled in the obj_ library that monero_add_library creates
+            target_include_directories(obj_device_trezor PRIVATE ${TREZOR_GIO_INCLUDE_DIRS})
+            target_link_libraries(device_trezor PRIVATE PkgConfig::TREZOR_GIO)
+        endif()
     endif()
 
 else()

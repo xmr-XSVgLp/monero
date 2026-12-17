@@ -31,7 +31,7 @@
 #define MONERO_TREZOR_BLE_HPP
 
 // Minimal Bluetooth LE access to a Trezor (Safe 7) for the THP transport.
-// Plain C++ interface; the macOS implementation (CoreBluetooth) lives in ble_macos.mm.
+// Plain C++ interface; macOS (CoreBluetooth) in ble_macos.mm, Linux (BlueZ over D-Bus) in ble_linux.cpp.
 //
 // Trezor GATT service (trezor-firmware nordic/trezor/trezor-ble/src/ble/ble_internal.h):
 //   service 8c000001-a59b-4d58-a9ad-073df69fa1b1
@@ -52,11 +52,11 @@ namespace ble {
   constexpr size_t PACKET_SIZE = 244;
 
   struct DeviceInfo {
-    std::string id;    // CoreBluetooth peripheral identifier (UUID string)
+    std::string id;    // macOS: CoreBluetooth peripheral UUID; Linux: Bluetooth address
     std::string name;  // advertised name, may be empty
   };
 
-  // Lists Trezors that are connected to this Mac or advertising nearby.
+  // Lists Trezors that are connected to this computer or advertising nearby.
   // Scans for at most `seconds`. Throws std::runtime_error when Bluetooth is off or not allowed.
   std::vector<DeviceInfo> scan(double seconds);
 
